@@ -2,13 +2,18 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "vexon-dns-ai",
   "main": "src/index.js",
-  "compatibility_date": "2026-12-01",
-  "observability": { "enabled": true },
-  "triggers": { "crons": ["*/15 * * * *"] },
+  "compatibility_date": "2026-04-01",
+  "compatibility_flags": ["nodejs_compat"],
   "d1_databases": [
-    { "binding": "DB", "database_name": "vexon-dns-db", "database_id": "REPLACE_WITH_D1_ID" }
+    {
+      "binding": "DB",
+      "database_name": "vexon-dns-db",
+      "database_id": "40297a24-6381-4874-a5df-a3a73ff4e2ea"
+    }
   ],
-  "ai": { "binding": "AI" },
+  "ai": {
+    "binding": "AI"
+  },
   "vars": {
     "DNS_MODE": "balanced",
     "UPSTREAM_DOH": "https://1.1.1.1/dns-query",
