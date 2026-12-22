@@ -1,0 +1,14 @@
+{
+  "name": "vexon-dns-ai",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Zero-VPS AI-DNS resolver on Cloudflare Workers, D1 and Workers AI",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "db:init": "wrangler d1 execute vexon-dns-db --remote --file=./schema.sql",
+    "cf:create-db": "wrangler d1 create vexon-dns-db"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
