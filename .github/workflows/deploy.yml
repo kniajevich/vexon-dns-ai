@@ -33,48 +33,18 @@ jobs:
         run: |
           set -euo pipefail
 
-          resolve_db_id() {
-            npx wrangler d1 list --json 2>/dev/null | node - <<'EOF'
-const fs = require('fs');
-const raw = fs.readFileSync(0, 'utf8').trim();
-const target = process.env.DB_NAME;
-const matchUuid = (v) => typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
-function walk(node) {
-  if (!node || typeof node !== 'object') return '';
-  if (Array.isArray(node)) {
-    for (const item of node) {
-      const found = walk(item);
-      if (found) return found;
-    }
-    return '';
-  }
-  const name = node.name || node.database_name || '';
-  const id = node.uuid || node.id || node.database_id || '';
-  if (name === target && matchUuid(id)) return id;
-  for (const val of Object.values(node)) {
-    const found = walk(val);
-    if (found) return found;
-  }
-  return '';
-}
-try {
-  const parsed = JSON.parse(raw);
-  console.log(walk(parsed));
-} catch {
-  const m = raw.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-  console.log(m ? m[0] : '');
-}
-EOF
-          }
+          RAW_LIST="$(npx wrangler d1 list --json 2>/dev/null || echo '[]')"
+          DB_ID="$(RAW_JSON="$RAW_LIST" node -e "const r = process.env.RAW_JSON || ''; const t = process.env.DB_NAME; const re = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i; function walk(n){ if(!n||typeof n!=='object') return ''; if(Array.isArray(n)){ for(const x of n){ const f=walk(x); if(f) return f; } return ''; } const name=n.name||n.database_name||''; const id=n.uuid||n.id||n.database_id||''; if(name===t && re.test(id)) return id; for(const v of Object.values(n)){ const f=walk(v); if(f) return f; } return ''; } try{ console.log(walk(JSON.parse(r))); }catch{ const m=r.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i); console.log(m?m[0]:''); }")"
 
-          DB_ID="$(resolve_db_id)"
           if [ -z "$DB_ID" ]; then
             CREATE_OUT="$(npx wrangler d1 create "$DB_NAME" 2>&1 || true)"
             echo "$CREATE_OUT"
             DB_ID="$(printf '%s\n' "$CREATE_OUT" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -n1 || true)"
           fi
+
           if [ -z "$DB_ID" ]; then
-            DB_ID="$(resolve_db_id)"
+            RAW_LIST="$(npx wrangler d1 list --json 2>/dev/null || echo '[]')"
+            DB_ID="$(RAW_JSON="$RAW_LIST" node -e "const r = process.env.RAW_JSON || ''; const t = process.env.DB_NAME; const re = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i; function walk(n){ if(!n||typeof n!=='object') return ''; if(Array.isArray(n)){ for(const x of n){ const f=walk(x); if(f) return f; } return ''; } const name=n.name||n.database_name||''; const id=n.uuid||n.id||n.database_id||''; if(name===t && re.test(id)) return id; for(const v of Object.values(n)){ const f=walk(v); if(f) return f; } return ''; } try{ console.log(walk(JSON.parse(r))); }catch{ const m=r.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i); console.log(m?m[0]:''); }")"
           fi
 
           echo "Resolved DB_ID=$DB_ID"
@@ -83,31 +53,7 @@ EOF
             exit 1
           fi
 
-          export DB_ID
-          node - <<'EOF'
-const fs = require('fs');
-const id = process.env.DB_ID;
-let updated = false;
-for (const file of ['wrangler.jsonc', 'wrangler.json', 'wrangler.toml']) {
-  if (!fs.existsSync(file)) continue;
-  const orig = fs.readFileSync(file, 'utf8');
-  let next = orig;
-  if (file.endsWith('.toml')) {
-    next = next.replace(/(database_id\s*=\s*)["'][^"']*["']/g, `$1"${id}"`);
-  } else {
-    next = next.replace(/(["']?database_id["']?\s*:\s*)["'][^"']*["']/g, `$1"${id}"`);
-  }
-  if (next !== orig) {
-    fs.writeFileSync(file, next, 'utf8');
-    console.log(`Hydrated database_id in ${file}`);
-    updated = true;
-  }
-}
-if (!updated) {
-  console.error('No database_id field matched in wrangler config');
-  process.exit(1);
-}
-EOF
+          HYDRATE_ID="$DB_ID" node -e "const fs=require('fs'); const id=process.env.HYDRATE_ID; let ok=false; for(const f of ['wrangler.jsonc','wrangler.json','wrangler.toml']){ if(!fs.existsSync(f)) continue; const orig=fs.readFileSync(f,'utf8'); const next=f.endsWith('.toml') ? orig.replace(/(database_id\s*=\s*)\"[^\"]*\"/g, (_,p)=>p+'"'+id+'"') : orig.replace(/(\"database_id\"\s*:\s*)\"[^\"]*\"/g, (_,p)=>p+'"'+id+'"'); if(next!==orig){ fs.writeFileSync(f,next,'utf8'); console.log('Hydrated database_id in '+f); ok=true; } } if(!ok){ console.error('No database_id field matched'); process.exit(1); }"
 
       - name: Init D1 schema (best effort)
         env:
