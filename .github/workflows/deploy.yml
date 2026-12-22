@@ -32,41 +32,82 @@ jobs:
           DB_NAME: vexon-dns-db
         run: |
           set -euo pipefail
-          DB_ID=$(npx wrangler d1 list --json | node -e "
-            const fs = require('fs');
-            const list = JSON.parse(fs.readFileSync(0, 'utf8'));
-            const hit = list.find((d) => d.name === process.env.DB_NAME || d.database_name === process.env.DB_NAME);
-            console.log(hit ? (hit.uuid || hit.id || '') : '');
-          ")
 
-          if [ -z \"$DB_ID\" ]; then
-            npx wrangler d1 create \"$DB_NAME\" >/dev/null
-            DB_ID=$(npx wrangler d1 list --json | node -e "
-              const fs = require('fs');
-              const list = JSON.parse(fs.readFileSync(0, 'utf8'));
-              const hit = list.find((d) => d.name === process.env.DB_NAME || d.database_name === process.env.DB_NAME);
-              console.log(hit ? (hit.uuid || hit.id || '') : '');
-            ")
+          resolve_db_id() {
+            npx wrangler d1 list --json 2>/dev/null | node - <<'EOF'
+const fs = require('fs');
+const raw = fs.readFileSync(0, 'utf8').trim();
+const target = process.env.DB_NAME;
+const matchUuid = (v) => typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+function walk(node) {
+  if (!node || typeof node !== 'object') return '';
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const found = walk(item);
+      if (found) return found;
+    }
+    return '';
+  }
+  const name = node.name || node.database_name || '';
+  const id = node.uuid || node.id || node.database_id || '';
+  if (name === target && matchUuid(id)) return id;
+  for (const val of Object.values(node)) {
+    const found = walk(val);
+    if (found) return found;
+  }
+  return '';
+}
+try {
+  const parsed = JSON.parse(raw);
+  console.log(walk(parsed));
+} catch {
+  const m = raw.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+  console.log(m ? m[0] : '');
+}
+EOF
+          }
+
+          DB_ID="$(resolve_db_id)"
+          if [ -z "$DB_ID" ]; then
+            CREATE_OUT="$(npx wrangler d1 create "$DB_NAME" 2>&1 || true)"
+            echo "$CREATE_OUT"
+            DB_ID="$(printf '%s\n' "$CREATE_OUT" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -n1 || true)"
+          fi
+          if [ -z "$DB_ID" ]; then
+            DB_ID="$(resolve_db_id)"
           fi
 
-          if [ -z \"$DB_ID\" ]; then
-            echo 'Failed to resolve D1 database_id' >&2
+          echo "Resolved DB_ID=$DB_ID"
+          if [ -z "$DB_ID" ]; then
+            echo "Failed to resolve D1 database_id for $DB_NAME" >&2
             exit 1
           fi
 
-          DB_ID=\"$DB_ID\" node -e "
-            const fs = require('fs');
-            const id = process.env.DB_ID;
-            if (fs.existsSync('wrangler.jsonc')) {
-              let s = fs.readFileSync('wrangler.jsonc', 'utf8');
-              s = s.replace(/(\"database_id\"\s*:\s*)\"[^\"]*\"/, (_, p1) => p1 + JSON.stringify(id));
-              fs.writeFileSync('wrangler.jsonc', s);
-            } else if (fs.existsSync('wrangler.toml')) {
-              let s = fs.readFileSync('wrangler.toml', 'utf8');
-              s = s.replace(/(database_id\s*=\s*)\"[^\"]*\"/, (_, p1) => p1 + JSON.stringify(id));
-              fs.writeFileSync('wrangler.toml', s);
-            }
-          "
+          export DB_ID
+          node - <<'EOF'
+const fs = require('fs');
+const id = process.env.DB_ID;
+let updated = false;
+for (const file of ['wrangler.jsonc', 'wrangler.json', 'wrangler.toml']) {
+  if (!fs.existsSync(file)) continue;
+  const orig = fs.readFileSync(file, 'utf8');
+  let next = orig;
+  if (file.endsWith('.toml')) {
+    next = next.replace(/(database_id\s*=\s*)["'][^"']*["']/g, `$1"${id}"`);
+  } else {
+    next = next.replace(/(["']?database_id["']?\s*:\s*)["'][^"']*["']/g, `$1"${id}"`);
+  }
+  if (next !== orig) {
+    fs.writeFileSync(file, next, 'utf8');
+    console.log(`Hydrated database_id in ${file}`);
+    updated = true;
+  }
+}
+if (!updated) {
+  console.error('No database_id field matched in wrangler config');
+  process.exit(1);
+}
+EOF
 
       - name: Init D1 schema (best effort)
         env:
