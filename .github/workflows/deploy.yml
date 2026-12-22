@@ -29,43 +29,44 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DB_NAME: vexon-dns-db
         run: |
           set -euo pipefail
-          DB_NAME="vexon-dns-db"
           DB_ID=$(npx wrangler d1 list --json | node -e "
             const fs = require('fs');
             const list = JSON.parse(fs.readFileSync(0, 'utf8'));
             const hit = list.find((d) => d.name === process.env.DB_NAME || d.database_name === process.env.DB_NAME);
             console.log(hit ? (hit.uuid || hit.id || '') : '');
-          " DB_NAME="$DB_NAME")
+          ")
 
-          if [ -z "$DB_ID" ]; then
-            npx wrangler d1 create "$DB_NAME" >/dev/null
+          if [ -z \"$DB_ID\" ]; then
+            npx wrangler d1 create \"$DB_NAME\" >/dev/null
             DB_ID=$(npx wrangler d1 list --json | node -e "
               const fs = require('fs');
               const list = JSON.parse(fs.readFileSync(0, 'utf8'));
               const hit = list.find((d) => d.name === process.env.DB_NAME || d.database_name === process.env.DB_NAME);
               console.log(hit ? (hit.uuid || hit.id || '') : '');
-            " DB_NAME="$DB_NAME")
+            ")
           fi
 
-          if [ -f wrangler.jsonc ]; then
-            node -e "
-              const fs = require('fs');
-              const p = 'wrangler.jsonc';
-              let s = fs.readFileSync(p, 'utf8');
-              s = s.replace(/(\"database_id\"\s*:\s*\")[^\"]*(\")/, '\\$1' + process.env.DB_ID + '\\$2');
-              fs.writeFileSync(p, s);
-            " DB_ID="$DB_ID"
-          elif [ -f wrangler.toml ]; then
-            node -e "
-              const fs = require('fs');
-              const p = 'wrangler.toml';
-              let s = fs.readFileSync(p, 'utf8');
-              s = s.replace(/(database_id\s*:\s*\")[^\"]*(\")/, '\\$1' + process.env.DB_ID + '\\$2');
-              fs.writeFileSync(p, s);
-            " DB_ID="$DB_ID"
+          if [ -z \"$DB_ID\" ]; then
+            echo 'Failed to resolve D1 database_id' >&2
+            exit 1
           fi
+
+          DB_ID=\"$DB_ID\" node -e "
+            const fs = require('fs');
+            const id = process.env.DB_ID;
+            if (fs.existsSync('wrangler.jsonc')) {
+              let s = fs.readFileSync('wrangler.jsonc', 'utf8');
+              s = s.replace(/(\"database_id\"\s*:\s*)\"[^\"]*\"/, (_, p1) => p1 + JSON.stringify(id));
+              fs.writeFileSync('wrangler.jsonc', s);
+            } else if (fs.existsSync('wrangler.toml')) {
+              let s = fs.readFileSync('wrangler.toml', 'utf8');
+              s = s.replace(/(database_id\s*=\s*)\"[^\"]*\"/, (_, p1) => p1 + JSON.stringify(id));
+              fs.writeFileSync('wrangler.toml', s);
+            }
+          "
 
       - name: Init D1 schema (best effort)
         env:
