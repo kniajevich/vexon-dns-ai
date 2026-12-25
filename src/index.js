@@ -44,6 +44,7 @@ const MEM_DECISIONS = new Map();
 const MEM_PENDING_LAST = new Map();
 const MEM_HIT_ACCUM = new Map();
 const MEM_HIT_LAST_FLUSH = new Map();
+const MEM_BLOOM = { loaded: false, data: null, meta: null, retryAt: 0 };
 
 const AI_CODE_MAP = {
   c: { verdict: "allow", score: 0.1, tag: "[clean]" },
@@ -112,6 +113,104 @@ function matchesDomainSet(domain, set) {
     if (set.has(c)) return true;
   }
   return set.has(domain);
+}
+
+function bloomHash1(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+function bloomHash2(str) {
+  let h = 5381;
+  for (let i = 0; i < str.length; i++) {
+    h = (Math.imul(h, 33) ^ str.charCodeAt(i)) >>> 0;
+  }
+  return (h | 1) >>> 0;
+}
+
+function parseBloomBuffer(buf) {
+  const bytes = new Uint8Array(buf);
+  if (bytes.length < 24) return null;
+  if (bytes[0] !== 0x56 || bytes[1] !== 0x58 || bytes[2] !== 0x42 || bytes[3] !== 0x46) return null;
+  if (bytes[4] !== 1) return null;
+  const k = bytes[5];
+  if (k < 1 || k > 32) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const mBits = view.getUint32(8, true);
+  const count = view.getUint32(12, true);
+  if (!mBits || (mBits % 8) !== 0) return null;
+  if (16 + (mBits / 8) !== bytes.length) return null;
+  return { bytes, k, mBits, count };
+}
+
+async function loadBloomFilter(env) {
+  if (MEM_BLOOM.loaded) return MEM_BLOOM.data;
+  const ts = nowSec();
+  if (ts < MEM_BLOOM.retryAt) return null;
+  if (!env || !env.ASSETS || typeof env.ASSETS.fetch !== "function") {
+    MEM_BLOOM.retryAt = ts + 300;
+    return null;
+  }
+  try {
+    const [binResp, metaResp] = await Promise.all([
+      env.ASSETS.fetch("https://assets.local/blocklist.bin"),
+      env.ASSETS.fetch("https://assets.local/blocklist.meta.json")
+    ]);
+    if (metaResp && metaResp.ok) {
+      MEM_BLOOM.meta = await metaResp.json();
+    }
+    if (binResp && binResp.ok) {
+      const parsed = parseBloomBuffer(await binResp.arrayBuffer());
+      if (parsed) {
+        MEM_BLOOM.data = parsed;
+        MEM_BLOOM.loaded = true;
+        return parsed;
+      }
+    }
+  } catch (_) {}
+  MEM_BLOOM.retryAt = ts + 300;
+  return null;
+}
+
+function bloomHasExact(bloom, str) {
+  const h1 = bloomHash1(str);
+  const h2 = bloomHash2(str);
+  const { bytes, k, mBits } = bloom;
+  for (let i = 0; i < k; i++) {
+    const idx = ((h1 + Math.imul(i, h2)) >>> 0) % mBits;
+    if ((bytes[16 + (idx >>> 3)] & (1 << (idx & 7))) === 0) return false;
+  }
+  return true;
+}
+
+function bloomHasDomain(bloom, domain) {
+  if (!bloom || !domain) return false;
+  const candidates = getSuffixCandidates(domain);
+  for (const c of candidates) {
+    if (bloomHasExact(bloom, c)) return true;
+  }
+  return false;
+}
+
+function getBlocklistStatus() {
+  if (MEM_BLOOM.data) {
+    return {
+      ready: true,
+      domains: (MEM_BLOOM.meta && MEM_BLOOM.meta.domains) || MEM_BLOOM.data.count,
+      updated_at: (MEM_BLOOM.meta && MEM_BLOOM.meta.updated_at) || null,
+      sources: (MEM_BLOOM.meta && MEM_BLOOM.meta.sources) || []
+    };
+  }
+  return {
+    ready: false,
+    domains: (MEM_BLOOM.meta && MEM_BLOOM.meta.domains) || 0,
+    updated_at: (MEM_BLOOM.meta && MEM_BLOOM.meta.updated_at) || null,
+    sources: (MEM_BLOOM.meta && MEM_BLOOM.meta.sources) || []
+  };
 }
 
 function decodeBase64Url(input) {
@@ -366,6 +465,7 @@ async function forwardUpstream(request, upstreamUrl, wireBody, tag, ctx, env, mo
   const respBytes = new Uint8Array(await resp.arrayBuffer());
   const cnames = parseDnsCnames(respBytes);
   const ts = nowSec();
+  const bloom = cnames.length ? await loadBloomFilter(env) : null;
 
   for (const cname of cnames) {
     if (cname === selfHost || matchesDomainSet(cname, STATIC_ALLOW)) continue;
@@ -376,17 +476,23 @@ async function forwardUpstream(request, upstreamUrl, wireBody, tag, ctx, env, mo
 
     if (cached) {
       recordCacheHit(ctx, env, cached.domain, ts);
+      if (cached.domain === cname && cached.verdict === "allow") continue;
       if (cached.verdict === "block") {
         return buildBlockedDnsResponse(wireBody, "blocked-cname-" + cached.source);
       }
       if (cached.verdict === "suspicious" && mode === "strict") {
         return buildBlockedDnsResponse(wireBody, "blocked-cname-suspicious");
       }
-      if (cached.verdict === "allow") continue;
     }
 
     if (matchesDomainSet(cname, STATIC_BLOCK)) {
       return buildBlockedDnsResponse(wireBody, "blocked-cname-static");
+    }
+
+    if (cached && cached.verdict === "allow") continue;
+
+    if (bloom && bloomHasDomain(bloom, cname)) {
+      return buildBlockedDnsResponse(wireBody, "blocked-cname-list");
     }
 
     if (heuristicCheck(cname).suspicious) {
@@ -434,28 +540,41 @@ async function handleDoh(request, env, ctx) {
       return forwardUpstream(request, upstreamUrl, wireBody, "allow-static", ctx, env, mode, selfHost);
     }
 
+    let cached = null;
     if (hasDb(env)) {
       try {
-        const cached = await lookupDecision(env, qname);
-        if (cached) {
-          recordCacheHit(ctx, env, cached.domain, ts);
-          if (cached.verdict === "block" && mode !== "monitor") {
-            return buildBlockedDnsResponse(wireBody, "blocked-cache");
-          }
-          if (cached.verdict === "suspicious" && mode === "strict") {
-            return buildBlockedDnsResponse(wireBody, "blocked-suspicious");
-          }
-          if (cached.verdict === "allow") {
-            return forwardUpstream(request, upstreamUrl, wireBody, "cache-allow", ctx, env, mode, selfHost);
-          }
-        }
+        cached = await lookupDecision(env, qname);
       } catch (_) {
         return forwardUpstream(request, upstreamUrl, wireBody, "db-fallback", ctx, env, mode, selfHost);
       }
     }
 
+    if (cached) {
+      recordCacheHit(ctx, env, cached.domain, ts);
+      if (cached.domain === qname && cached.verdict === "allow") {
+        return forwardUpstream(request, upstreamUrl, wireBody, "cache-allow", ctx, env, mode, selfHost);
+      }
+      if (cached.verdict === "block" && mode !== "monitor") {
+        return buildBlockedDnsResponse(wireBody, cached.domain === qname ? "blocked-cache" : "blocked-cache-parent");
+      }
+      if (cached.verdict === "suspicious" && mode === "strict") {
+        return buildBlockedDnsResponse(wireBody, cached.domain === qname ? "blocked-suspicious" : "blocked-suspicious-parent");
+      }
+    }
+
     if (mode !== "monitor" && matchesDomainSet(qname, STATIC_BLOCK)) {
       return buildBlockedDnsResponse(wireBody, "blocked-static");
+    }
+
+    if (cached && cached.verdict === "allow") {
+      return forwardUpstream(request, upstreamUrl, wireBody, "cache-allow-parent", ctx, env, mode, selfHost);
+    }
+
+    if (mode !== "monitor") {
+      const bloom = await loadBloomFilter(env);
+      if (bloom && bloomHasDomain(bloom, qname)) {
+        return buildBlockedDnsResponse(wireBody, "blocked-list");
+      }
     }
 
     if (heuristicCheck(qname).suspicious) {
@@ -632,8 +751,8 @@ async function runAiBatch(env) {
 function renderDashboardShell(authConfigured) {
   const warn = authConfigured
     ? ""
-    : "<p style='color:#fbbf24'>ADMIN_TOKEN is not configured. Run: wrangler secret put ADMIN_TOKEN (DoH keeps working normally).</p>";
-  return "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>VEXON DNS AI</title><style>body{font-family:system-ui;background:#0b1020;color:#e2e8f0;max-width:960px;margin:24px auto;padding:0 16px}table{width:100%;border-collapse:collapse;margin-top:12px}th,td{border-bottom:1px solid #1e293b;padding:8px;text-align:left;font-size:14px}button,input,select{background:#1e293b;color:#f8fafc;border:1px solid #334155;padding:8px 12px;border-radius:8px}button{cursor:pointer}.row{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.muted{color:#94a3b8;font-size:13px}</style></head><body><h1>VEXON DNS AI</h1>" + warn + "<p id='status' class='muted'>Enter ADMIN_TOKEN to load dashboard.</p><div class='row'><input id='tok' type='password' placeholder='Admin token'><button onclick='saveToken()'>Unlock</button><button onclick='setMode(\"monitor\")'>Monitor</button><button onclick='setMode(\"balanced\")'>Balanced</button><button onclick='setMode(\"strict\")'>Strict</button><button onclick='runBatch()'>AI Batch Now</button></div><div class='row'><input id='dom' placeholder='example.com'><select id='verd'><option value='block'>block</option><option value='allow'>allow</option><option value='suspicious'>suspicious</option></select><button onclick='overrideDomain()'>Save Rule</button></div><h3>Decision Cache</h3><table><thead><tr><th>Domain</th><th>Verdict</th><th>Score</th><th>Source</th><th>Reason</th><th>Hits</th></tr></thead><tbody id='cache'></tbody></table><h3>AI Queue</h3><table><thead><tr><th>Domain</th><th>Hits</th></tr></thead><tbody id='queue'></tbody></table><script>const tokEl=document.getElementById('tok');tokEl.value=sessionStorage.getItem('vexon_tok')||'';function esc(v){return String(v==null?'':v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;');}function hdr(){const t=tokEl.value.trim();const h={'Content-Type':'application/json'};if(t)h['X-Admin-Token']=t;return h;}function saveToken(){sessionStorage.setItem('vexon_tok',tokEl.value.trim());load();}async function load(){const st=document.getElementById('status');const r=await fetch('/api/dashboard',{headers:hdr()});if(!r.ok){st.textContent='Unauthorized or token missing ('+r.status+')';return;}const d=await r.json();st.textContent='Mode: '+d.mode+' | DB: '+(d.db_ready?'ready':'offline')+' | AI runs today: '+d.ai_runs_today+'/'+d.ai_daily_limit;document.getElementById('cache').innerHTML=(d.recent||[]).map(x=>'<tr><td>'+esc(x.domain)+'</td><td>'+esc(x.verdict)+'</td><td>'+esc(x.score)+'</td><td>'+esc(x.source)+'</td><td>'+esc(x.reason)+'</td><td>'+esc(x.hits)+'</td></tr>').join('');document.getElementById('queue').innerHTML=(d.pending||[]).map(x=>'<tr><td>'+esc(x.domain)+'</td><td>'+esc(x.hits)+'</td></tr>').join('');}async function setMode(m){await fetch('/api/mode',{method:'POST',headers:hdr(),body:JSON.stringify({mode:m})});load();}async function runBatch(){const st=document.getElementById('status');st.textContent='Running AI batch...';const r=await fetch('/api/analyze',{method:'POST',headers:hdr()});const d=await r.json();alert(JSON.stringify(d,null,2));load();}async function overrideDomain(){const domain=document.getElementById('dom').value.trim();const verdict=document.getElementById('verd').value;if(!domain)return;await fetch('/api/override',{method:'POST',headers:hdr(),body:JSON.stringify({domain,verdict})});document.getElementById('dom').value='';load();}if(tokEl.value)load();</script></body></html>";
+    : "<p style='color:#fbbf24'>ADMIN_TOKEN is not configured. Add it in Cloudflare Settings (Secret).</p>";
+  return "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>VEXON DNS AI</title><style>body{font-family:system-ui;background:#0b1020;color:#e2e8f0;max-width:960px;margin:24px auto;padding:0 16px}table{width:100%;border-collapse:collapse;margin-top:12px}th,td{border-bottom:1px solid #1e293b;padding:8px;text-align:left;font-size:14px}button,input,select{background:#1e293b;color:#f8fafc;border:1px solid #334155;padding:8px 12px;border-radius:8px}button{cursor:pointer}.row{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.muted{color:#94a3b8;font-size:13px}</style></head><body><h1>VEXON DNS AI</h1>" + warn + "<p id='status' class='muted'>Enter ADMIN_TOKEN to load dashboard.</p><p id='blstatus' class='muted'></p><div class='row'><input id='tok' type='password' placeholder='Admin token'><button onclick='saveToken()'>Unlock</button><button onclick='setMode(\"monitor\")'>Monitor</button><button onclick='setMode(\"balanced\")'>Balanced</button><button onclick='setMode(\"strict\")'>Strict</button><button onclick='runBatch()'>AI Batch Now</button></div><div class='row'><input id='dom' placeholder='example.com'><select id='verd'><option value='block'>block</option><option value='allow'>allow</option><option value='suspicious'>suspicious</option></select><button onclick='overrideDomain()'>Save Rule</button></div><h3>Decision Cache</h3><table><thead><tr><th>Domain</th><th>Verdict</th><th>Score</th><th>Source</th><th>Reason</th><th>Hits</th></tr></thead><tbody id='cache'></tbody></table><h3>AI Queue</h3><table><thead><tr><th>Domain</th><th>Hits</th></tr></thead><tbody id='queue'></tbody></table><script>const tokEl=document.getElementById('tok');tokEl.value=sessionStorage.getItem('vexon_tok')||'';function esc(v){return String(v==null?'':v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;');}function hdr(){const t=tokEl.value.trim();const h={'Content-Type':'application/json'};if(t)h['X-Admin-Token']=t;return h;}function saveToken(){sessionStorage.setItem('vexon_tok',tokEl.value.trim());load();}async function load(){const st=document.getElementById('status');const bl=document.getElementById('blstatus');const r=await fetch('/api/dashboard',{headers:hdr()});if(!r.ok){st.textContent='Unauthorized or token missing ('+r.status+')';return;}const d=await r.json();st.textContent='Mode: '+d.mode+' | DB: '+(d.db_ready?'ready':'offline')+' | AI runs today: '+d.ai_runs_today+'/'+d.ai_daily_limit;if(d.blocklist&&d.blocklist.ready){bl.textContent='Blocklist: '+d.blocklist.domains+' domains (updated '+(d.blocklist.updated_at||'n/a')+')';}else{bl.textContent='Blocklist: waiting for first GitHub Action build';}document.getElementById('cache').innerHTML=(d.recent||[]).map(x=>'<tr><td>'+esc(x.domain)+'</td><td>'+esc(x.verdict)+'</td><td>'+esc(x.score)+'</td><td>'+esc(x.source)+'</td><td>'+esc(x.reason)+'</td><td>'+esc(x.hits)+'</td></tr>').join('');document.getElementById('queue').innerHTML=(d.pending||[]).map(x=>'<tr><td>'+esc(x.domain)+'</td><td>'+esc(x.hits)+'</td></tr>').join('');}async function setMode(m){await fetch('/api/mode',{method:'POST',headers:hdr(),body:JSON.stringify({mode:m})});load();}async function runBatch(){const st=document.getElementById('status');st.textContent='Running AI batch...';const r=await fetch('/api/analyze',{method:'POST',headers:hdr()});const d=await r.json();alert(JSON.stringify(d,null,2));load();}async function overrideDomain(){const domain=document.getElementById('dom').value.trim();const verdict=document.getElementById('verd').value;if(!domain)return;await fetch('/api/override',{method:'POST',headers:hdr(),body:JSON.stringify({domain,verdict})});document.getElementById('dom').value='';load();}if(tokEl.value)load();</script></body></html>";
 }
 
 export default {
@@ -658,12 +777,14 @@ export default {
     }
 
     if (url.pathname === "/api/stats" && request.method === "GET") {
+      await loadBloomFilter(env);
+      const blocklist = getBlocklistStatus();
       const mode = await getMode(env);
       const authConfigured = Boolean(env.ADMIN_TOKEN);
       if (!isAuthorizedAdmin(request, env)) {
-        return jsonResp({ ok: true, auth_configured: authConfigured, mode, db_ready: hasDb(env) });
+        return jsonResp({ ok: true, auth_configured: authConfigured, mode, db_ready: hasDb(env), blocklist_ready: blocklist.ready });
       }
-      if (!hasDb(env)) return jsonResp({ ok: true, auth_configured: authConfigured, db_ready: false, mode });
+      if (!hasDb(env)) return jsonResp({ ok: true, auth_configured: authConfigured, db_ready: false, mode, blocklist });
       try {
         const budgetKey = "ai_runs_" + todayUtc();
         const cacheCount = await env.DB.prepare("SELECT COUNT(*) AS c FROM domains_cache").first();
@@ -674,13 +795,14 @@ export default {
           auth_configured: authConfigured,
           db_ready: true,
           mode,
+          blocklist,
           cached: (cacheCount && cacheCount.c) || 0,
           pending: (pendingCount && pendingCount.c) || 0,
           ai_runs_today: Number(budgetRow && budgetRow.value) || 0,
           ai_daily_limit: Math.max(1, Number(env.AI_MAX_BATCHES_PER_DAY) || 150)
         });
       } catch (_) {
-        return jsonResp({ ok: true, auth_configured: authConfigured, db_ready: false, mode });
+        return jsonResp({ ok: true, auth_configured: authConfigured, db_ready: false, mode, blocklist });
       }
     }
 
@@ -691,10 +813,12 @@ export default {
     }
 
     if (url.pathname === "/api/dashboard" && request.method === "GET") {
+      await loadBloomFilter(env);
+      const blocklist = getBlocklistStatus();
       const mode = await getMode(env);
       const dailyLimit = Math.max(1, Number(env.AI_MAX_BATCHES_PER_DAY) || 150);
       if (!hasDb(env)) {
-        return jsonResp({ mode, db_ready: false, recent: [], pending: [], ai_runs_today: 0, ai_daily_limit: dailyLimit });
+        return jsonResp({ mode, db_ready: false, blocklist, recent: [], pending: [], ai_runs_today: 0, ai_daily_limit: dailyLimit });
       }
       try {
         const budgetKey = "ai_runs_" + todayUtc();
@@ -708,13 +832,14 @@ export default {
         return jsonResp({
           mode,
           db_ready: true,
+          blocklist,
           recent,
           pending,
           ai_runs_today: Number(budgetRow && budgetRow.value) || 0,
           ai_daily_limit: dailyLimit
         });
       } catch (_) {
-        return jsonResp({ mode, db_ready: false, recent: [], pending: [], ai_runs_today: 0, ai_daily_limit: dailyLimit });
+        return jsonResp({ mode, db_ready: false, blocklist, recent: [], pending: [], ai_runs_today: 0, ai_daily_limit: dailyLimit });
       }
     }
 
