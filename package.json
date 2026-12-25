@@ -1,12 +1,38 @@
 {
   "name": "vexon-dns-ai",
   "private": true,
-  "version": "0.1.0",
-  "description": "Zero-VPS AI-DNS resolver on Cloudflare Workers, D1 and Workers AI",
+  "version": "0.2.0",
+  "description": "Zero-VPS AI-DNS resolver on Cloudflare Workers, D1, Workers AI and daily Bloom blocklists",
   "scripts": {
-    "deploy": "wrangler deploy",
-    "db:init": "wrangler d1 execute vexon-dns-db --remote --file=./schema.sql",
+    "deploy": "npm run db:init && wrangler deploy",
+    "db:init": "wrangler d1 execute DB --remote --file=./schema.sql",
+    "build:blocklist": "node scripts/build-blocklist.mjs",
     "cf:create-db": "wrangler d1 create vexon-dns-db"
+  },
+  "cloudflare": {
+    "bindings": {
+      "ADMIN_TOKEN": {
+        "description": "Secret token protecting the web dashboard and `/api/*` endpoints. Generate a random string with `openssl rand -hex 32`."
+      },
+      "DNS_MODE": {
+        "description": "Initial filtering mode: `balanced` (recommended), `monitor` (log only), or `strict` (also blocks suspicious heuristics)."
+      },
+      "UPSTREAM_DOH": {
+        "description": "Upstream DNS-over-HTTPS resolver URL."
+      },
+      "AI_MODEL": {
+        "description": "Primary Workers AI model for classifying unknown domains."
+      },
+      "AI_FALLBACK_MODEL": {
+        "description": "Fallback Workers AI model if the primary model fails."
+      },
+      "AI_MAX_BATCHES_PER_DAY": {
+        "description": "Daily UTC cap on AI batches to stay inside the free tier."
+      },
+      "AI_BATCH_SIZE": {
+        "description": "Maximum number of pending domains classified per AI batch (1-25)."
+      }
+    }
   },
   "devDependencies": {
     "wrangler": "^4.0.0"

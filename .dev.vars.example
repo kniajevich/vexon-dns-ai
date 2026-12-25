@@ -1,0 +1,1 @@
+ADMIN_TOKEN=change-me-to-a-long-random-token # Secret token protecting the web dashboard and /api/* endpoints
