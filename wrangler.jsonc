@@ -4,6 +4,9 @@
   "main": "src/index.js",
   "compatibility_date": "2026-04-01",
   "compatibility_flags": ["nodejs_compat"],
+  "triggers": {
+    "crons": ["*/30 * * * *"]
+  },
   "d1_databases": [
     {
       "binding": "DB",
@@ -17,6 +20,9 @@
   "vars": {
     "DNS_MODE": "balanced",
     "UPSTREAM_DOH": "https://1.1.1.1/dns-query",
-    "AI_MODEL": "@cf/meta/llama-3.1-8b-instruct-fp8"
+    "AI_MODEL": "@cf/meta/llama-3.1-8b-instruct-fp8-fast",
+    "AI_FALLBACK_MODEL": "@cf/ibm-granite/granite-4.0-h-micro",
+    "AI_MAX_BATCHES_PER_DAY": "150",
+    "AI_BATCH_SIZE": "20"
   }
 }
