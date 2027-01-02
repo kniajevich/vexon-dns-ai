@@ -1,10 +1,10 @@
 {
   "ready": true,
-  "domains": 354472,
-  "bits": 7089440,
+  "domains": 352141,
+  "bits": 7042824,
   "hashes": 13,
-  "bytes": 886196,
-  "updated_at": "2027-01-01",
+  "bytes": 880369,
+  "updated_at": "2027-01-02",
   "sources": [
     "hagezi-pro",
     "oisd-big"
